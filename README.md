@@ -45,6 +45,23 @@ write_submission("submission.csv", rank_signal(scores))
 # symbol,signal — sorted rows, every signal strictly inside (0, 1)
 ```
 
+## Live example: CoinGecko to submission in one command
+
+`examples/live_to_submission.py` runs the whole chain against the real
+(free, keyless) CoinGecko API — one request per coin, cache-friendly:
+
+```bash
+python examples/live_to_submission.py --out submission.csv --cache /tmp/cg-cache
+# BTC: 200 facts, score 0.0438465
+# ...
+# wrote submission.csv with 20 symbols
+```
+
+Repeat runs with `--cache` are offline and byte-identical. On the p2p field
+the same observation facts are knit by many nodes and the canonical series
+comes from vank consensus (`finknit.vote.float_consensus`); this example is
+one node's view.
+
 Part of the [FinField](https://github.com/FinField) field: [facts](https://github.com/FinField/facts) ·
 [scrapers](https://github.com/FinField/scrapers) · [knit](https://github.com/FinField/knit) ·
 [agents](https://github.com/FinField/agents) · [signals](https://github.com/FinField/signals)
