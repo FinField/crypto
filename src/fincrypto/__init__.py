@@ -18,19 +18,33 @@ from .features import (
     volume_trend,
     volumes,
 )
+from .factors import (
+    amihud_illiquidity,
+    downside_volatility,
+    factor_facts,
+    ma_gap,
+    max_return,
+    skew,
+)
 from .universe import entity_for, load_universe, symbol_of, symbols
 
 __version__ = "0.1.0"
 
 __all__ = [
+    "amihud_illiquidity",
     "closes",
     "compose_score",
+    "downside_volatility",
     "entity_for",
+    "factor_facts",
     "feature_facts",
     "feature_map",
     "load_universe",
+    "ma_gap",
+    "max_return",
     "momentum",
     "rank_signal",
+    "skew",
     "symbol_of",
     "symbols",
     "volatility",
