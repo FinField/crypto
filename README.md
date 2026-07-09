@@ -65,3 +65,29 @@ one node's view.
 Part of the [FinField](https://github.com/FinField) field: [facts](https://github.com/FinField/facts) ·
 [scrapers](https://github.com/FinField/scrapers) · [knit](https://github.com/FinField/knit) ·
 [agents](https://github.com/FinField/agents) · [signals](https://github.com/FinField/signals)
+
+## Extended factor zoo — the edge features
+
+`fincrypto.factors` adds the cross-sectional factors that carry real edge in crypto,
+all from the same per-day `finfield:close` / `finfield:volume` facts, exact-Decimal,
+mintable via `factor_facts` (scale-6 `pure`, `derived_from` CID chains):
+
+| factor | concept | why it has edge |
+|---|---|---|
+| multi-horizon momentum | `fincrypto:momentum_14d` / `_180d` | short + long trend |
+| multi-horizon volatility | `fincrypto:volatility_7d` / `_90d` | risk normalization |
+| downside volatility | `fincrypto:downside_vol_30d` | semideviation / crash risk |
+| lottery (MAX) | `fincrypto:max_return_14d` | high-max coins under-perform |
+| moving-average gap | `fincrypto:ma_gap_30` / `_90` | trend / distance from MA |
+| return skewness | `fincrypto:skew_30d` | skew premium |
+| short volume trend | `fincrypto:volume_trend_7d` | flow acceleration |
+| Amihud illiquidity | `fincrypto:amihud_illiq_30d` | illiquidity premium from close×volume |
+
+```python
+from fincrypto import factor_facts
+feats = factor_facts(entity.entity_id, consensus_facts[sym], asof_day="2026-07-05")
+```
+
+The standard `feature_facts` pack is unchanged and byte-stable; `factor_facts` is
+purely additive. Amihud is reported ×1e9 so it survives scale-6; rank (all Numerai
+submits) is invariant to any positive scaling.
