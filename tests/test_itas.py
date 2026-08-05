@@ -75,6 +75,40 @@ def test_candidate_drops_symbols_missing_the_concept():
     assert candidate(panel, "fincrypto:absent", 1) == {}
 
 
+def test_ties_share_a_rank_instead_of_borrowing_symbol_order():
+    panel = {"AAA": {MOM: Decimal("5")}, "BBB": {MOM: Decimal("5")},
+             "CCC": {MOM: Decimal("9")}}
+    ranked = candidate(panel, MOM, 1)
+    assert ranked["AAA"] == ranked["BBB"]          # tied input, tied output
+    assert ranked["CCC"] > ranked["AAA"]
+    assert all(Decimal(0) < v < Decimal(1) for v in ranked.values())
+
+
+def test_a_factor_paired_with_its_own_inverse_carries_nothing():
+    """The defect real data exposed: this scored a perfect correlation.
+
+    ``+1`` and ``-1`` on one factor are mirror images, so fusing them is a flat
+    line — no ordering, no information. Splitting tied ranks on symbol made both
+    halves carry the same alphabetical order, which survived the fusion and read
+    to the critic as signal. Greedy then picked exactly this pair
+    (``volatility_60d -1`` with ``volatility_60d +1``) as its best architecture
+    on live Numerai Crypto training data, scoring +0.31 out of thin air.
+    """
+    panel = {f"S{i}": {MOM: Decimal(i)} for i in range(6)}
+    flat = fuse([candidate(panel, MOM, 1), candidate(panel, MOM, -1)])
+    assert len(set(flat.values())) == 1, flat
+    target = {f"S{i}": Decimal(i * i) for i in range(6)}
+    assert round_corr(flat, target) is None
+
+
+def test_search_refuses_the_degenerate_pair():
+    panels, targets = linear_world()
+    # MOM +1 is perfect here, so the mirror pair can only win if the critic is
+    # still crediting tie-break order.
+    arch = search([(MOM, 1), (MOM, -1)], panels, targets, sorted(panels), size=2)
+    assert (MOM, -1) not in arch
+
+
 def test_fuse_is_a_mean_and_neutralises_missing_coverage():
     a = {"AAA": Decimal("0.25"), "BBB": Decimal("0.75")}
     b = {"AAA": Decimal("0.75"), "BBB": Decimal("0.25")}

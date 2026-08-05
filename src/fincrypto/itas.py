@@ -60,25 +60,28 @@ def candidate(panel: Panel, concept: str, sign: int) -> dict[str, Decimal]:
 
     Symbols missing the concept are dropped rather than defaulted, so a factor
     is never credited for coverage it does not have — coverage varies a lot in
-    crypto, where a listing may be weeks old. Ranks are ``(i+1)/(n+1)``
-    quantized to six places, the same transform and tie-break
-    :func:`fincrypto.export.rank_signal` applies.
+    crypto, where a listing may be weeks old. Ranks land in (0,1) quantized to
+    six places, as :func:`fincrypto.export.rank_signal` produces them, but
+    **tied values share the average rank** instead of being split on symbol.
+
+    Splitting them is what the submission path does, and has to: a CSV needs a
+    total order. Inside the search it is poison, because it writes alphabetical
+    symbol order into the signal where the critic cannot tell it apart from
+    information. The clearest symptom is a factor paired with its own inverse,
+    which should fuse to a flat line carrying nothing and instead scored a
+    *perfect* correlation on real Numerai Crypto data — both halves smuggled
+    the same symbol order through the fusion. Break ties once, at submission,
+    and never before.
     """
     raw = {
         symbol: features[concept] * sign
         for symbol, features in panel.items()
         if concept in features
     }
-    ordered = sorted(raw, key=lambda s: (raw[s], s))
-    n = len(ordered)
-    with localcontext() as ctx:
-        ctx.prec = PREC
-        return {
-            symbol: (Decimal(i + 1) / Decimal(n + 1)).quantize(
-                QUANTUM, rounding=ROUND_HALF_EVEN
-            )
-            for i, symbol in enumerate(ordered)
-        }
+    return {
+        symbol: rank.quantize(QUANTUM, rounding=ROUND_HALF_EVEN)
+        for symbol, rank in _average_ranks(raw).items()
+    }
 
 
 def fuse(rankings: Sequence[dict[str, Decimal]]) -> dict[str, Decimal]:
@@ -114,12 +117,30 @@ def architecture_ranking(
     return fuse([candidate(panel, concept, sign) for concept, sign in arch])
 
 
-def _ranks(values: dict[str, Decimal]) -> dict[str, Decimal]:
-    ordered = sorted(values, key=lambda s: (values[s], s))
-    n = len(ordered)
+def _average_ranks(values: dict[str, Decimal]) -> dict[str, Decimal]:
+    """Ranks in (0,1) where equal values share the mean of the ranks they span.
+
+    Standard rank-with-ties. The property that matters here is what it does to a
+    signal with no dispersion: every entry gets the same rank, so the variance
+    downstream is zero and :func:`round_corr` correctly reports None. Assigning
+    distinct ranks to tied values would instead hand back whatever order the
+    symbols happen to sort in.
+    """
+    keys = sorted(values, key=lambda k: (values[k], k))
+    n = len(keys)
+    out: dict[str, Decimal] = {}
     with localcontext() as ctx:
         ctx.prec = PREC
-        return {s: Decimal(i + 1) / Decimal(n + 1) for i, s in enumerate(ordered)}
+        start = 0
+        while start < n:
+            stop = start
+            while stop + 1 < n and values[keys[stop + 1]] == values[keys[start]]:
+                stop += 1
+            shared = (Decimal(start + 1) + Decimal(stop + 1)) / Decimal(2) / Decimal(n + 1)
+            for i in range(start, stop + 1):
+                out[keys[i]] = shared
+            start = stop + 1
+    return out
 
 
 def round_corr(signal: dict[str, Decimal], targets: Targets) -> Optional[Decimal]:
@@ -128,13 +149,15 @@ def round_corr(signal: dict[str, Decimal], targets: Targets) -> Optional[Decimal
     Both sides are rank-transformed and then correlated (Spearman as Pearson on
     ranks), which is what the tournament's correlation rewards and which no
     monotone rescaling of the signal can move. Scored on the symbols present in
-    both. None when fewer than three overlap or either side has no dispersion.
+    both. None when fewer than three overlap or either side has no dispersion —
+    and dispersion is judged after tie-aware ranking, so a flat signal reads as
+    the nothing it is instead of borrowing an order from the symbol names.
     """
     shared = sorted(set(signal) & set(targets))
     if len(shared) < 3:
         return None
-    x = _ranks({s: signal[s] for s in shared})
-    y = _ranks({s: targets[s] for s in shared})
+    x = _average_ranks({s: signal[s] for s in shared})
+    y = _average_ranks({s: targets[s] for s in shared})
     with localcontext() as ctx:
         ctx.prec = PREC
         n = Decimal(len(shared))
