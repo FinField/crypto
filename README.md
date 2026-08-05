@@ -91,3 +91,70 @@ feats = factor_facts(entity.entity_id, consensus_facts[sym], asof_day="2026-07-0
 The standard `feature_facts` pack is unchanged and byte-stable; `factor_facts` is
 purely additive. Amihud is reported ×1e9 so it survives scale-6; rank (all Numerai
 submits) is invariant to any positive scaling.
+
+## Architecture search — which factors, at what weight, and does it survive?
+
+`compose_score` fixes a recipe *and* a weight — `momentum_30d - 0.5 * volatility_30d` —
+while the zoo above mints eleven more factors. Which subset, in which direction, at what
+relative weight, is an *architecture*, and `fincrypto.itas` searches it rather than
+guessing, following [Archon](https://arxiv.org/abs/2409.15254): declare the architecture
+as a config, search the space against a held-out objective, gate the winner on a
+falsifiable test.
+
+| Archon component | here |
+|---|---|
+| generator | one factor + sign → a candidate ranking (`candidate`) |
+| fuser | mean rank across candidates (`fuse`) — rank space, since only order is scored |
+| ranker | `rank_signal`, unchanged |
+| critic | per-round rank correlation with the target (`round_corr`) |
+| verifier | expanding round splits that never train on a round they score (`expanding_round_splits`) |
+| unit test | probability of backtest overfitting, CSCV (`pbo`) |
+
+**The `0.5` becomes searchable.** Greedy selection runs *with replacement*, so picking
+momentum twice against volatility once expresses a 2:1 weight without fitting a
+coefficient. On a synthetic target that really is `momentum × 2 − volatility`, the search
+recovers exactly that ratio:
+
+```
+weight recovery — target is momentum x2 minus volatility
+  architecture   ['momentum_30d +1', 'volatility_30d -1', 'momentum_30d +1']
+  momentum only  +0.8687
+  1:1 blend      +0.9217
+  searched       +1.0000
+```
+
+Ratios of small integers are all the resolution a signal this noisy supports; fitting a
+continuous weight on crypto cross sections is fitting the sample.
+
+**Read PBO before shipping.** Crypto sharpens this: rounds arrive daily, the cross
+section is a few hundred symbols, and the venue history is short — more chances to win on
+noise, less data to expose it. `examples/architecture_search.py` shows both outcomes on
+worlds where the right answer is known in advance:
+
+```
+signal world — factor_0 predicts the target
+  in-sample      +0.2983
+  out-of-sample  +0.2917   (per fold +0.2757 .. +0.3106)
+  PBO            0.000   SHIP
+
+null world — nothing predicts anything
+  in-sample      +0.0731
+  out-of-sample  -0.0395   (per fold -0.0850 .. -0.0096)
+  PBO            0.657   DO NOT SHIP
+```
+
+The null world still hands you a positive in-sample score off a 20-architecture sweep.
+That number is precisely what the gate is for.
+
+```python
+from fincrypto import search, cross_validate, pbo, to_config
+
+pool = [(f"fincrypto:{f}", s) for f in ("momentum_14d", "ma_gap_90", "amihud_illiq_30d")
+        for s in (1, -1)]
+arch = search(pool, panels, targets, train_rounds)  # panels: {round: {symbol: {concept: Decimal}}}
+folds = cross_validate(pool, panels, targets)       # searched per fold, scored on unseen rounds
+json.dump(to_config(arch), open("architecture.json", "w"))  # commit next to the submission
+```
+
+Everything stays Decimal, so a chosen architecture reproduces to the byte and the signals
+it mints keep stable CIDs; only `pbo` uses float, needing a logit and never becoming a fact.

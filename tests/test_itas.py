@@ -1,0 +1,228 @@
+"""Architecture search: rank-space fusion, forward-only folds, and the PBO gate.
+
+The tests that matter are the negative ones. A search harness that always
+returns an architecture is worthless — the point is that it declines when the
+pool is noise, refuses to train on rounds it scores, and reports a high PBO when
+a sweep's winner is a coin flip. One test also pins the claim that motivates
+this module for crypto specifically: the hard-coded ``0.5`` in ``compose_score``
+becomes searchable, expressed as generator multiplicity rather than a fitted
+number.
+"""
+from decimal import Decimal
+
+from fincrypto import (
+    architecture_ranking,
+    candidate,
+    cross_validate,
+    expanding_round_splits,
+    from_config,
+    fuse,
+    pbo,
+    rank_signal,
+    round_corr,
+    score_rounds,
+    search,
+    to_config,
+)
+from fincrypto.itas import mean
+
+MOM = "fincrypto:momentum_30d"
+VOL = "fincrypto:volatility_30d"
+NOISE = "fincrypto:skew_30d"
+
+
+def linear_world(n_rounds: int = 12, n_symbols: int = 8):
+    """A world where MOM predicts the target exactly and NOISE alternates sign.
+
+    NOISE is not random: it flips direction every round, so it is useless on
+    average while being locally perfect — the trap a search run on a single
+    split walks straight into.
+    """
+    panels, targets = {}, {}
+    for r in range(n_rounds):
+        label = f"2026-01-{r + 1:02d}"
+        flip = 1 if r % 2 == 0 else -1
+        panels[label] = {
+            f"SYM{i}": {
+                MOM: Decimal(i),
+                VOL: Decimal(n_symbols - i),
+                NOISE: Decimal(i * flip),
+            }
+            for i in range(n_symbols)
+        }
+        targets[label] = {f"SYM{i}": Decimal(i) for i in range(n_symbols)}
+    return panels, targets
+
+
+def test_candidate_ranks_in_unit_interval_and_respects_sign():
+    panel = {
+        "AAA": {MOM: Decimal("1")},
+        "BBB": {MOM: Decimal("2")},
+        "CCC": {MOM: Decimal("3")},
+    }
+    up = candidate(panel, MOM, 1)
+    assert up == {"AAA": Decimal("0.250000"), "BBB": Decimal("0.500000"),
+                  "CCC": Decimal("0.750000")}
+    assert candidate(panel, MOM, -1) == {"CCC": Decimal("0.250000"),
+                                         "BBB": Decimal("0.500000"),
+                                         "AAA": Decimal("0.750000")}
+    assert all(Decimal(0) < v < Decimal(1) for v in up.values())
+
+
+def test_candidate_drops_symbols_missing_the_concept():
+    panel = {"AAA": {MOM: Decimal("1")}, "BBB": {VOL: Decimal("2")}}
+    assert set(candidate(panel, MOM, 1)) == {"AAA"}
+    assert candidate(panel, "fincrypto:absent", 1) == {}
+
+
+def test_fuse_is_a_mean_and_neutralises_missing_coverage():
+    a = {"AAA": Decimal("0.25"), "BBB": Decimal("0.75")}
+    b = {"AAA": Decimal("0.75"), "BBB": Decimal("0.25")}
+    assert fuse([a, b]) == {"AAA": Decimal("0.5"), "BBB": Decimal("0.5")}
+    assert fuse([a, {"CCC": Decimal("0.5")}])["CCC"] == Decimal("0.5")
+    assert fuse([]) == {}
+    assert fuse([a, b]) == fuse([b, a])
+
+
+def test_round_corr_is_monotone_invariant_and_signed():
+    signal = {"AAA": Decimal("1"), "BBB": Decimal("2"), "CCC": Decimal("3")}
+    target = {"AAA": Decimal("10"), "BBB": Decimal("20"), "CCC": Decimal("30")}
+    assert round_corr(signal, target) == Decimal(1)
+    assert round_corr({s: v ** 3 for s, v in signal.items()}, target) == Decimal(1)
+    assert round_corr({"AAA": Decimal("3"), "BBB": Decimal("2"), "CCC": Decimal("1")},
+                      target) == Decimal(-1)
+
+
+def test_round_corr_none_when_undecidable():
+    target = {"AAA": Decimal("1"), "BBB": Decimal("2"), "CCC": Decimal("3")}
+    assert round_corr({"AAA": Decimal("1")}, target) is None
+    assert round_corr({}, {}) is None
+
+
+def test_expanding_splits_never_look_ahead():
+    rounds = [f"2026-01-{i:02d}" for i in range(1, 13)]
+    splits = expanding_round_splits(rounds, folds=3)
+    assert len(splits) == 3
+    for train, test in splits:
+        assert max(train) < min(test)
+    assert [len(train) for train, _ in splits] == [3, 6, 9]
+    assert splits[-1][1][-1] == rounds[-1]
+
+
+def test_expanding_splits_degrade_gracefully():
+    assert expanding_round_splits(["a", "b"], folds=5) == []
+    assert expanding_round_splits([], folds=1) == []
+
+
+def test_search_finds_the_predictive_factor_and_rejects_the_inverted_one():
+    panels, targets = linear_world()
+    rounds = sorted(panels)
+    pool = [(MOM, 1), (MOM, -1), (VOL, 1), (VOL, -1)]
+    arch = search(pool, panels, targets, rounds, size=3)
+    assert arch
+    # MOM tracks the target and VOL is its mirror, so either correct direction
+    # is a fair pick; the inverted ones never are.
+    assert set(arch) <= {(MOM, 1), (VOL, -1)}
+    assert mean(score_rounds(arch, panels, targets, rounds)) == Decimal(1)
+
+
+def test_search_returns_empty_when_no_generator_helps():
+    panels, targets = linear_world(n_rounds=4, n_symbols=6)
+    assert search([(MOM, -1)], panels, targets, sorted(panels), size=3) == []
+
+
+def test_search_is_deterministic_and_respects_size():
+    panels, targets = linear_world()
+    pool = [(MOM, 1), (VOL, -1), (NOISE, 1), (NOISE, -1)]
+    first = search(pool, panels, targets, sorted(panels), size=2)
+    assert first == search(list(reversed(pool)), panels, targets, sorted(panels), size=2)
+    assert len(first) <= 2
+
+
+def test_multiplicity_expresses_the_weight_compose_score_hard_codes():
+    """The searchable replacement for ``momentum - 0.5 * volatility``.
+
+    Targets here are driven by momentum with volatility as a real but weaker
+    drag, and momentum and volatility are made independent so no single factor
+    can stand in for the pair. A blend must therefore beat momentum alone, and
+    the search must reach it by picking momentum more often than volatility —
+    a ratio of counts, never a fitted coefficient.
+    """
+    panels, targets = {}, {}
+    n = 24
+    for r in range(16):
+        label = f"2026-02-{r + 1:02d}"
+        panel, target = {}, {}
+        for i in range(n):
+            # independent by construction: momentum walks i, volatility walks a
+            # shifted index, so the two orderings share no useful information
+            momentum = Decimal(i)
+            volatility = Decimal((i * 7) % n)
+            panel[f"SYM{i}"] = {MOM: momentum, VOL: volatility}
+            target[f"SYM{i}"] = momentum * 2 - volatility
+        panels[label], targets[label] = panel, target
+
+    rounds = sorted(panels)
+    pool = [(MOM, 1), (MOM, -1), (VOL, 1), (VOL, -1)]
+    arch = search(pool, panels, targets, rounds, size=4)
+
+    momentum_slots = sum(1 for c, s in arch if (c, s) == (MOM, 1))
+    volatility_slots = sum(1 for c, s in arch if (c, s) == (VOL, -1))
+    assert momentum_slots > volatility_slots >= 1, arch
+
+    blended = mean(score_rounds(arch, panels, targets, rounds))
+    momentum_only = mean(score_rounds([(MOM, 1)], panels, targets, rounds))
+    assert blended > momentum_only
+
+
+def test_cross_validate_scores_only_on_unseen_rounds():
+    panels, targets = linear_world(n_rounds=12)
+    folds = cross_validate([(MOM, 1), (NOISE, 1)], panels, targets, folds=3, size=2)
+    assert len(folds) == 3
+    for arch, oos in folds:
+        assert arch and oos is not None
+        assert oos == Decimal(1)  # MOM generalises; the alternating NOISE cannot
+
+
+def test_architecture_ranking_composes_into_the_submission_path():
+    panels, _ = linear_world(n_rounds=1, n_symbols=4)
+    label = sorted(panels)[0]
+    ranked = rank_signal(architecture_ranking(panels[label], [(MOM, 1)]))
+    assert len(ranked) == 4
+    assert all(Decimal(0) < s < Decimal(1) for s in ranked.values())
+
+
+def test_config_round_trip_is_declarative_and_lossless():
+    arch = [(MOM, 1), (VOL, -1), (MOM, 1)]
+    config = to_config(arch)
+    assert config["layers"][0]["type"] == "generator"
+    assert config["layers"][1] == {"type": "fuser", "method": "rank_mean"}
+    assert from_config(config) == arch
+    assert from_config({}) == []
+
+
+def test_pbo_is_high_when_each_winner_is_tuned_to_its_own_stretch():
+    # Architecture i works only during block i and fails everywhere else — the
+    # textbook overfit. Whichever tops an in-sample partition has, by
+    # construction, no good stretch left out of sample.
+    blocks, span = 4, 4
+    rows = [
+        [1.0 if j // span == i else -1.0 for j in range(blocks * span)]
+        for i in range(blocks)
+    ]
+    value = pbo(rows, blocks=blocks)
+    assert value is not None and value > 0.5
+
+
+def test_pbo_is_low_when_one_architecture_is_genuinely_better():
+    rounds = 16
+    strong = [1.0] * rounds
+    weak = [[0.01 * i] * rounds for i in range(5)]
+    assert pbo([strong] + weak, blocks=4) == 0.0
+
+
+def test_pbo_declines_on_degenerate_input():
+    assert pbo([[1.0] * 8], blocks=4) is None            # a single architecture
+    assert pbo([[1.0] * 8, [0.0] * 8], blocks=3) is None  # odd block count
+    assert pbo([[1.0] * 2, [0.0] * 2], blocks=4) is None  # fewer rounds than blocks
+    assert pbo([[1.0] * 8, [0.0] * 7], blocks=4) is None  # ragged rows
