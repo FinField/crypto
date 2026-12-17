@@ -17,7 +17,8 @@ fuser            :func:`fuse` — mean rank across candidates (rank space,
 ranker           :func:`fincrypto.export.rank_signal`, unchanged
 critic           :func:`round_corr` — rank correlation with the round target
 verifier         :func:`expanding_round_splits` — forward-only splits that
-                 never train on a round at or after the one they score
+                 never train on a round at or after the one they score, nor
+                 on one whose target window overlaps it (the embargo)
 unit test        :func:`pbo` — probability of backtest overfitting (CSCV);
                  an architecture that fails the gate does not ship
 ===============  =========================================================
@@ -53,6 +54,14 @@ from .features import PREC, QUANTUM
 # (an ISO day, matching Numerai Crypto's daily rounds).
 Panel = dict[str, dict[str, Decimal]]
 Targets = dict[str, Decimal]
+
+# How many rounds one round's target spans. Numerai Crypto has a single target,
+# "the returns of the token after 30 days" (docs.numer.ai/numerai-crypto/data),
+# and rounds are daily, so a round's target window overlaps those of the next
+# 29 rounds. Splits must leave at least that many rounds between the last one
+# trained on and the first one scored; the default embargo leaves 30, one to
+# spare for the publication lag.
+TARGET_HORIZON_ROUNDS = 30
 
 
 def candidate(panel: Panel, concept: str, sign: int) -> dict[str, Decimal]:
@@ -172,7 +181,7 @@ def round_corr(signal: dict[str, Decimal], targets: Targets) -> Optional[Decimal
 
 
 def expanding_round_splits(
-    rounds: Sequence[str], folds: int
+    rounds: Sequence[str], folds: int, embargo: int = TARGET_HORIZON_ROUNDS
 ) -> list[tuple[list[str], list[str]]]:
     """The verifier: round-wise splits that only ever test forward in time.
 
@@ -181,9 +190,22 @@ def expanding_round_splits(
     sliding window. Never shuffle rounds here: a shuffle leaks a later cross
     section into training, and crypto's regime shifts make that leak large.
 
+    Ordering alone is not enough. A round's target is a forward return that
+    resolves :data:`TARGET_HORIZON_ROUNDS` rounds later, so the last rounds of
+    an adjacent training block share most of their target window with the first
+    test rounds, and the search is scored partly on returns it trained on.
+    ``embargo`` rounds are therefore dropped from the end of every training
+    block, leaving that gap before the test block; the test blocks themselves
+    are unchanged. A fold whose training block the embargo empties is skipped.
+    ``embargo`` counts positions in the sorted round list, so scale it when the
+    rounds passed in are a sample rather than consecutive days. ``embargo=0``
+    gives the unpurged splits and is only honest when targets do not overlap.
+
     Returns ``folds`` ``(train, test)`` pairs, or fewer when there are too few
     rounds to cut that many.
     """
+    if embargo < 0:
+        raise ValueError(f"embargo must be >= 0, got {embargo}")
     ordered = sorted(rounds)
     n = len(ordered)
     if folds < 1 or n < folds + 1:
@@ -193,7 +215,7 @@ def expanding_round_splits(
         return []
     out = []
     for k in range(1, folds + 1):
-        train = ordered[: block * k]
+        train = ordered[: max(0, block * k - embargo)]
         test = ordered[block * k: block * (k + 1)] if k < folds else ordered[block * k:]
         if train and test:
             out.append((train, test))
@@ -279,17 +301,20 @@ def cross_validate(
     targets: dict[str, Targets],
     folds: int = 4,
     size: int = 8,
+    embargo: int = TARGET_HORIZON_ROUNDS,
 ) -> list[tuple[list[tuple[str, int]], Optional[Decimal]]]:
     """Search on each training block, score the winner on the rounds that follow.
 
     The honest estimate of what a searched architecture is worth: the search
-    never sees the rounds it is judged on. A pick that is strong in-sample and
-    weak here is the search fitting round noise, which is the failure mode this
-    module exists to catch. Architectures that swing wildly between folds are
-    the same tell. Returns one ``(architecture, oos_mean)`` per fold.
+    never sees the rounds it is judged on, nor — through ``embargo``, see
+    :func:`expanding_round_splits` — any round whose target window overlaps
+    theirs. A pick that is strong in-sample and weak here is the search fitting
+    round noise, which is the failure mode this module exists to catch.
+    Architectures that swing wildly between folds are the same tell. Returns one
+    ``(architecture, oos_mean)`` per fold the embargo leaves standing.
     """
     out = []
-    for train, test in expanding_round_splits(sorted(panels), folds):
+    for train, test in expanding_round_splits(sorted(panels), folds, embargo=embargo):
         arch = search(generators, panels, targets, train, size=size)
         out.append((arch, mean(score_rounds(arch, panels, targets, test)) if arch else None))
     return out
@@ -341,6 +366,19 @@ def pbo(performance: Sequence[Sequence[float]], blocks: int = 8) -> Optional[flo
 
 def _slice_mean(row: Sequence[float], index: Sequence[int]) -> float:
     return sum(row[i] for i in index) / len(index) if index else 0.0
+
+
+def gate_verdict(gate: Optional[float], threshold: float = 0.2) -> str:
+    """Render a :func:`pbo` reading as ``"<value>   SHIP"`` or ``DO NOT SHIP``.
+
+    Fails closed: :func:`pbo` returns None when it cannot judge — too few
+    architectures or rounds, or ragged rows because :func:`score_rounds` skipped
+    an unscorable round for some architectures and not others — and a sweep the
+    gate could not judge does not ship.
+    """
+    if gate is None:
+        return f"{'n/a':<5}   DO NOT SHIP"
+    return f"{gate:.3f}   {'SHIP' if gate < threshold else 'DO NOT SHIP'}"
 
 
 def to_config(arch: Sequence[tuple[str, int]]) -> dict:

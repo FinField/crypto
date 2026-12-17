@@ -107,7 +107,7 @@ falsifiable test.
 | fuser | mean rank across candidates (`fuse`) — rank space, since only order is scored |
 | ranker | `rank_signal`, unchanged |
 | critic | per-round rank correlation with the target (`round_corr`) |
-| verifier | expanding round splits that never train on a round they score (`expanding_round_splits`) |
+| verifier | expanding round splits that never train on a round they score, embargoed by the 30-round target horizon (`expanding_round_splits`) |
 | unit test | probability of backtest overfitting, CSCV (`pbo`) |
 
 **The `0.5` becomes searchable.** Greedy selection runs *with replacement*, so picking
@@ -119,7 +119,7 @@ recovers exactly that ratio:
 weight recovery — target is momentum x2 minus volatility
   architecture   ['momentum_30d +1', 'volatility_30d -1', 'momentum_30d +1']
   momentum only  +0.8687
-  1:1 blend      +0.9217
+  1:1 blend      +0.9309
   searched       +1.0000
 ```
 
@@ -138,13 +138,21 @@ signal world — factor_0 predicts the target
   PBO            0.000   SHIP
 
 null world — nothing predicts anything
-  in-sample      +0.0731
-  out-of-sample  -0.0395   (per fold -0.0850 .. -0.0096)
+  in-sample      +0.0730
+  out-of-sample  -0.0396   (per fold -0.0872 .. -0.0087)
   PBO            0.657   DO NOT SHIP
 ```
 
 The null world still hands you a positive in-sample score off a 20-architecture sweep.
-That number is precisely what the gate is for.
+That number is precisely what the gate is for. A gate that cannot be computed (`pbo`
+returns `None`) reads as DO NOT SHIP (`gate_verdict`).
+
+**Embargo the folds.** Numerai Crypto's target is the token's return over the next 30
+days and rounds are daily, so adjacent rounds share most of their target window. Ordering
+the folds is not enough: `cross_validate` drops `TARGET_HORIZON_ROUNDS` (30) rounds from
+the end of every training block before scoring the next one, and skips any fold left with
+no training rounds. The synthetic example passes `embargo=0` only because its rounds draw independent
+targets; on sampled rounds, scale the embargo to the sampling stride.
 
 ```python
 from fincrypto import search, cross_validate, pbo, to_config
@@ -152,7 +160,7 @@ from fincrypto import search, cross_validate, pbo, to_config
 pool = [(f"fincrypto:{f}", s) for f in ("momentum_14d", "ma_gap_90", "amihud_illiq_30d")
         for s in (1, -1)]
 arch = search(pool, panels, targets, train_rounds)  # panels: {round: {symbol: {concept: Decimal}}}
-folds = cross_validate(pool, panels, targets)       # searched per fold, scored on unseen rounds
+folds = cross_validate(pool, panels, targets)       # searched per fold, 30-round embargo, scored on unseen rounds
 json.dump(to_config(arch), open("architecture.json", "w"))  # commit next to the submission
 ```
 

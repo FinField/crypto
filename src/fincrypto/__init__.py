@@ -30,9 +30,11 @@ from .itas import (
     architecture_ranking,
     candidate,
     cross_validate,
+    TARGET_HORIZON_ROUNDS,
     expanding_round_splits,
     from_config,
     fuse,
+    gate_verdict,
     pbo,
     round_corr,
     score_rounds,
@@ -44,6 +46,7 @@ from .universe import entity_for, load_universe, symbol_of, symbols
 __version__ = "0.1.0"
 
 __all__ = [
+    "TARGET_HORIZON_ROUNDS",
     "amihud_illiquidity",
     "architecture_ranking",
     "candidate",
@@ -58,6 +61,7 @@ __all__ = [
     "feature_map",
     "from_config",
     "fuse",
+    "gate_verdict",
     "load_universe",
     "ma_gap",
     "max_return",

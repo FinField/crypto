@@ -10,13 +10,18 @@ number.
 """
 from decimal import Decimal
 
+import pytest
+
+import fincrypto.itas as itas
 from fincrypto import (
+    TARGET_HORIZON_ROUNDS,
     architecture_ranking,
     candidate,
     cross_validate,
     expanding_round_splits,
     from_config,
     fuse,
+    gate_verdict,
     pbo,
     rank_signal,
     round_corr,
@@ -135,12 +140,66 @@ def test_round_corr_none_when_undecidable():
 
 def test_expanding_splits_never_look_ahead():
     rounds = [f"2026-01-{i:02d}" for i in range(1, 13)]
-    splits = expanding_round_splits(rounds, folds=3)
+    splits = expanding_round_splits(rounds, folds=3, embargo=0)
     assert len(splits) == 3
     for train, test in splits:
         assert max(train) < min(test)
     assert [len(train) for train, _ in splits] == [3, 6, 9]
     assert splits[-1][1][-1] == rounds[-1]
+
+
+def test_embargo_zero_reproduces_the_unpurged_splits():
+    rounds = [f"2026-01-{i:02d}" for i in range(1, 13)]
+    assert expanding_round_splits(rounds, folds=3, embargo=0) == [
+        (rounds[:3], rounds[3:6]),
+        (rounds[:6], rounds[6:9]),
+        (rounds[:9], rounds[9:]),
+    ]
+
+
+def days(n: int) -> list[str]:
+    return [f"r{i:04d}" for i in range(n)]
+
+
+@pytest.mark.parametrize("embargo", [1, 5, TARGET_HORIZON_ROUNDS])
+def test_embargo_leaves_a_gap_between_train_and_test(embargo):
+    """No training round may share a target window with a round it is scored on.
+
+    The last training round and the first test round must sit more than
+    ``embargo`` positions apart, while the test blocks stay exactly the ones the
+    unpurged splits would score.
+    """
+    rounds = days(200)
+    purged = expanding_round_splits(rounds, folds=4, embargo=embargo)
+    plain = expanding_round_splits(rounds, folds=4, embargo=0)
+    assert purged
+    for train, test in purged:
+        gap = rounds.index(min(test)) - rounds.index(max(train)) - 1
+        assert gap >= embargo
+    assert [test for _, test in purged] == [test for _, test in plain][-len(purged):]
+
+
+def test_default_embargo_is_the_target_horizon():
+    assert TARGET_HORIZON_ROUNDS == 30  # 30-day target, daily rounds
+    rounds = days(200)
+    assert expanding_round_splits(rounds, folds=4) == expanding_round_splits(
+        rounds, folds=4, embargo=TARGET_HORIZON_ROUNDS
+    )
+    for train, test in expanding_round_splits(rounds, folds=4):
+        assert rounds.index(min(test)) - rounds.index(max(train)) > TARGET_HORIZON_ROUNDS
+
+
+def test_embargo_skips_folds_it_empties():
+    rounds = days(12)  # block of 3: training blocks of 3, 6, 9 before the embargo
+    splits = expanding_round_splits(rounds, folds=3, embargo=4)
+    assert [len(train) for train, _ in splits] == [2, 5]
+    assert all(train for train, _ in splits)
+    assert expanding_round_splits(rounds, folds=3, embargo=9) == []
+
+
+def test_negative_embargo_is_refused():
+    with pytest.raises(ValueError):
+        expanding_round_splits(days(12), folds=3, embargo=-1)
 
 
 def test_expanding_splits_degrade_gracefully():
@@ -211,11 +270,35 @@ def test_multiplicity_expresses_the_weight_compose_score_hard_codes():
 
 def test_cross_validate_scores_only_on_unseen_rounds():
     panels, targets = linear_world(n_rounds=12)
-    folds = cross_validate([(MOM, 1), (NOISE, 1)], panels, targets, folds=3, size=2)
+    folds = cross_validate([(MOM, 1), (NOISE, 1)], panels, targets, folds=3, size=2, embargo=0)
     assert len(folds) == 3
     for arch, oos in folds:
         assert arch and oos is not None
         assert oos == Decimal(1)  # MOM generalises; the alternating NOISE cannot
+
+
+@pytest.mark.parametrize("embargo", [None, 0, 4])
+def test_cross_validate_searches_only_embargoed_training_blocks(monkeypatch, embargo):
+    panels, targets = linear_world(n_rounds=96)  # long enough for the default embargo
+    seen = []
+
+    def spy(generators, panels, targets, rounds, size=8):
+        seen.append(list(rounds))
+        return [(MOM, 1)]
+
+    monkeypatch.setattr(itas, "search", spy)
+    kwargs = {} if embargo is None else {"embargo": embargo}
+    folds = cross_validate([(MOM, 1)], panels, targets, folds=3, size=2, **kwargs)
+    expected = expanding_round_splits(
+        sorted(panels), 3, embargo=TARGET_HORIZON_ROUNDS if embargo is None else embargo
+    )
+    assert seen and seen == [train for train, _ in expected]
+    assert len(folds) == len(expected)
+
+
+def test_cross_validate_default_declines_a_history_shorter_than_the_horizon():
+    panels, targets = linear_world(n_rounds=12)
+    assert cross_validate([(MOM, 1), (NOISE, 1)], panels, targets, folds=3, size=2) == []
 
 
 def test_architecture_ranking_composes_into_the_submission_path():
@@ -260,3 +343,14 @@ def test_pbo_declines_on_degenerate_input():
     assert pbo([[1.0] * 8, [0.0] * 8], blocks=3) is None  # odd block count
     assert pbo([[1.0] * 2, [0.0] * 2], blocks=4) is None  # fewer rounds than blocks
     assert pbo([[1.0] * 8, [0.0] * 7], blocks=4) is None  # ragged rows
+
+
+def test_gate_verdict_fails_closed_when_pbo_cannot_judge():
+    # score_rounds skips unscorable rounds, so rows can come back ragged and
+    # pbo then returns None; the verdict must print, and must not ship.
+    ragged = pbo([[1.0] * 8, [0.0] * 7], blocks=4)
+    assert ragged is None
+    assert gate_verdict(ragged) == "n/a     DO NOT SHIP"
+    assert gate_verdict(0.0) == "0.000   SHIP"
+    assert gate_verdict(0.657) == "0.657   DO NOT SHIP"
+    assert gate_verdict(0.2) == "0.200   DO NOT SHIP"
